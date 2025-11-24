@@ -35,6 +35,7 @@ result = model.simulate(tspan=[0, 100], t_eval=np.linspace(0, 100, 1000))
 which will return a dictionary of the values of the Quantities at each time point, and t_eval.
 """
 import numpy as np
+import copy
 
 from sympympy.expression import Expression
 
@@ -45,16 +46,32 @@ class Quantity:
     def __init__(
         self,
         name: str,
-        initial: float,
+        initial: Optional[float] = None,
         is_nonnegative: bool = True
     ) -> None:
         self.name = name
         self.initial = initial
-        self.value = initial
+        self.value = initial if initial is not None else None
         self.is_nonnegative = is_nonnegative
+    
+    @property
+    def is_specified(self) -> bool:
+        """Return True if both initial and value are set, False otherwise."""
+        return self.initial is not None and self.value is not None
+    
+    def copy_state_from(self, other: 'Quantity') -> None:
+        """Copy state attributes (initial and value) from another quantity.
+        
+        Args:
+            other: Quantity object to copy state from
+        """
+        self.initial = other.initial
+        self.value = other.value
     
     def __call__(self) -> float:
         """Make Quantity callable to return its current value."""
+        if self.value is None:
+            raise ValueError(f"Quantity '{self.name}' has no value set")
         return self.value
     
     def __repr__(self) -> str:
@@ -106,13 +123,28 @@ class Parameter:
     def __init__(
         self,
         name: str,
-        value: float
+        value: Optional[float] = None
     ) -> None:
         self.name = name
         self.value = value
     
+    @property
+    def is_specified(self) -> bool:
+        """Return True if value is set, False otherwise."""
+        return self.value is not None
+    
+    def copy_state_from(self, other: 'Parameter') -> None:
+        """Copy state attribute (value) from another parameter.
+        
+        Args:
+            other: Parameter object to copy state from
+        """
+        self.value = other.value
+    
     def __call__(self) -> float:
         """Make Parameter callable to return its current value."""
+        if self.value is None:
+            raise ValueError(f"Parameter '{self.name}' has no value set")
         return self.value
     
     def __repr__(self) -> str:
@@ -182,12 +214,12 @@ class Model:
         self.transports = {}
         self.t = Quantity("t", initial=0.0)
 
-    def add_quantity(self, name: str, initial: float):
+    def add_quantity(self, name: str, initial: Optional[float] = None):
         q = Quantity(name, initial)
         self.quantities[name] = q
         return q
 
-    def add_parameter(self, name: str, value: float):
+    def add_parameter(self, name: str, value: Optional[float] = None):
         p = Parameter(name, value)
         self.parameters[name] = p
         return p
@@ -202,6 +234,83 @@ class Model:
         t = Transport(name, rate, source, target)
         self.transports[name] = t
         return t
+
+    def with_state(
+        self,
+        quantities: Optional[Dict[Union[str, Quantity], Union[Dict[str, Any], Quantity]]] = None,
+        parameters: Optional[Dict[Union[str, Parameter], Union[Dict[str, Any], Parameter]]] = None,
+    ) -> 'Model':
+        """Create a copy of the model with specified quantity and parameter values.
+        
+        Args:
+            quantities: Dictionary mapping quantity names or objects to state dicts or quantity objects.
+                       State dicts can contain 'value' and/or 'initial' keys.
+                       Quantity objects will have their 'value' and 'initial' attributes copied.
+            parameters: Dictionary mapping parameter names or objects to state dicts or parameter objects.
+                       State dicts can contain 'value' key.
+                       Parameter objects will have their 'value' attribute copied.
+        
+        Returns:
+            A new Model instance with the specified state values set.
+        
+        Example:
+            model_with_state = model.with_state(
+                quantities={"A": {"initial": 100, "value": 100}},
+                parameters={"k": {"value": 0.1}}
+            )
+            # or using objects as values:
+            model_with_state = model.with_state(
+                quantities={A: another_A_quantity},
+                parameters={k: another_k_parameter}
+            )
+        """
+        # create a deep copy of the model
+        new_model = copy.deepcopy(self)
+        
+        # helper to extract name from key (string or object)
+        def _get_name(key: Union[str, Quantity, Parameter], type_name: str) -> str:
+            if hasattr(key, 'name'):
+                return key.name
+            if isinstance(key, str):
+                return key
+            raise TypeError(f"{type_name} key must be str or {type_name}, got {type(key)}")
+        
+        # helper to update a collection with state values
+        def _update_collection(
+            collection: Dict[str, Any],
+            updates: Dict[Union[str, Quantity, Parameter], Union[Dict[str, Any], Quantity, Parameter]],
+            type_name: str,
+            expected_obj_type: type
+        ) -> None:
+            for key, value in updates.items():
+                name = _get_name(key, type_name)
+                if name not in collection:
+                    raise ValueError(f"{type_name} '{name}' not found in model")
+                
+                if isinstance(value, dict):
+                    # update attributes from dict
+                    obj = collection[name]
+                    if "value" in value:
+                        obj.value = value["value"]
+                    if "initial" in value:
+                        obj.initial = value["initial"]
+                    # if only value is set and initial is none, set initial to value
+                    if "value" in value and hasattr(obj, 'initial') and obj.initial is None:
+                        obj.initial = value["value"]
+                elif isinstance(value, expected_obj_type):
+                    # copy state from new object to existing object to preserve references
+                    obj = collection[name]
+                    obj.copy_state_from(value)
+                else:
+                    raise TypeError(f"{type_name} value must be dict or {type_name}, got {type(value)}")
+        
+        # update quantities and parameters
+        if quantities is not None:
+            _update_collection(new_model.quantities, quantities, "quantity", Quantity)
+        if parameters is not None:
+            _update_collection(new_model.parameters, parameters, "parameter", Parameter)
+        
+        return new_model
 
     def simulate(
         self,
@@ -233,20 +342,24 @@ class Model:
         # quantities
         print(f"\nQuantities ({len(self.quantities)}):")
         if self.quantities:
-            print(f"  {'Name':<15} {'Initial Value':<15}")
-            print(f"  {'-' * 15} {'-' * 15}")
+            print(f"  {'Name':<15} {'Initial Value':<15} {'Specified':<10}")
+            print(f"  {'-' * 15} {'-' * 15} {'-' * 10}")
             for name, qty in sorted(self.quantities.items()):
-                print(f"  {name:<15} {qty.initial:<15.6g}")
+                initial_str = f"{qty.initial:.6g}" if qty.initial is not None else "None"
+                specified_str = "Yes" if qty.is_specified else "No"
+                print(f"  {name:<15} {initial_str:<15} {specified_str:<10}")
         else:
             print("  (none)")
         
         # parameters
         print(f"\nParameters ({len(self.parameters)}):")
         if self.parameters:
-            print(f"  {'Name':<15} {'Value':<15}")
-            print(f"  {'-' * 15} {'-' * 15}")
+            print(f"  {'Name':<15} {'Value':<15} {'Specified':<10}")
+            print(f"  {'-' * 15} {'-' * 15} {'-' * 10}")
             for name, param in sorted(self.parameters.items()):
-                print(f"  {name:<15} {param.value:<15.6g}")
+                value_str = f"{param.value:.6g}" if param.value is not None else "None"
+                specified_str = "Yes" if param.is_specified else "No"
+                print(f"  {name:<15} {value_str:<15} {specified_str:<10}")
         else:
             print("  (none)")
         
